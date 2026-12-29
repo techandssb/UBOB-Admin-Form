@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { getAllOutlets } from "../../services/outlet/OutletService";
 import { getAllMedia } from "../../services/media/MediaLibraryService";
 
@@ -26,22 +26,49 @@ function displayValue(value: string | number | null | undefined): string {
   return String(value);
 }
 
+/*
+ * The application timezone is fixed at Malaysia time (UTC+08:00).
+ *
+ * "Daily" only cares about time of day, so its date is pinned to a sentinel
+ * so the column stays a normal TIMESTAMPTZ. Whatever reads this for playback
+ * later must ignore the date portion for Daily screens.
+ */
+const OUTLET_TIMEZONE_OFFSET = "+08:00";
+const DAILY_SENTINEL_DATE = "1970-01-01";
+const MALAYSIA_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/*
+ * Parse a timestamp coming from the backend.
+ *
+ * The backend stores timestamps in UTC. If an ISO string arrives without a
+ * timezone suffix (for example from a TIMESTAMP column) treat it as UTC,
+ * never as the browser's local time.
+ */
+function parseStoredInstant(value: string): Date {
+  const trimmed = value.trim();
+  const hasTimezone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(trimmed);
+  return new Date(hasTimezone ? trimmed : `${trimmed}Z`);
+}
+
 function displayDate(value: string | null | undefined): string {
   if (!value) return "Null";
-  return new Date(value).toLocaleString();
+  const parsed = parseStoredInstant(value);
+  if (Number.isNaN(parsed.getTime())) return "Null";
+  return parsed.toLocaleString("en-MY", { timeZone: "Asia/Kuala_Lumpur" });
 }
 
 /*
-  Pulls "YYYY-MM-DD" and "HH:MM" straight out of the stored ISO string,
-    without going through a Date object, so we don't get timezone drift
-    when round-tripping into separate date/time inputs.
+  Converts a stored timestamp into Malaysia date ("YYYY-MM-DD") and
+  time ("HH:MM") parts, independent of the browser's local timezone.
+  This keeps edit-form round-trips consistent with the +08:00 offset
+  that buildScheduleFields always sends back to the backend.
 */
-function splitDateTime(iso: string | null | undefined, isDaily = false): {
+export function splitDateTime(iso: string | null | undefined, isDaily = false): {
   date: string;
   time: string;
 } {
   if (!iso) return { date: "", time: "" };
-  const parsed = new Date(iso);
+  const parsed = parseStoredInstant(iso);
 
   if (Number.isNaN(parsed.getTime())) {
     return {
@@ -50,66 +77,48 @@ function splitDateTime(iso: string | null | undefined, isDaily = false): {
     };
   }
 
-  // The application timezone is fixed at UTC+08:00.
-  if(isDaily){
-    const malaysiaTime = new Date(parsed.getTime() + 8 * 60 * 60 * 1000);
+  const malaysiaTime = new Date(parsed.getTime() + MALAYSIA_OFFSET_MS);
+  const isoString = malaysiaTime.toISOString();
 
-    const hours = String(malaysiaTime.getUTCHours()).padStart(2, "0");
+  const date = isoString.slice(0, 10);
+  const time = isoString.slice(11, 16);
 
-    const minutes = String(malaysiaTime.getUTCMinutes()).padStart(2, "0");
-
-    return{
+  if (isDaily) {
+    return {
       date: DAILY_SENTINEL_DATE,
-      time: `${hours}:${minutes}`,
+      time,
     };
   }
 
-  const year = parsed.getFullYear();
-  
-  const month = String(
-    parsed.getMonth() + 1,
-  ).padStart(2, "0");
-
-  const day = String(
-    parsed.getDate(),
-  ).padStart(2, "0");
-
-  const hours = String(
-    parsed.getHours(),
-  ).padStart(2, "0");
-
-  const minutes = String(
-    parsed.getMinutes(),
-  ).padStart(2, "0");
-
-  return {
-    date: `${year}-${month}-${day}`,
-    time: `${hours}:${minutes}`,
-  };
+  return { date, time };
 }
 
-/*
- * "Daily" only cares about time of day
- * Date is pinned to a sentinel so the column stays a normal TIMESTAMPTZ
- * Whatever reads this for playback later must ignore the date portion for Daily screens.
- */
-const OUTLET_TIMEZONE_OFFSET = "+08:00";
-const DAILY_SENTINEL_DATE = "1970-01-01";
+export function isLtoExpired(
+  screen: Pick<OutletScreen, "frequency" | "end_datetime">,
+  now: number,
+): boolean {
+  if (screen.frequency !== "LTO" || !screen.end_datetime) return false;
+
+  const end = parseStoredInstant(screen.end_datetime);
+  if (Number.isNaN(end.getTime())) return false;
+
+  return now > end.getTime();
+}
 
 function displayScreenSchedule(screen: OutletScreen): string {
   if (screen.frequency === "Evergreen") return "All day";
-  
+
   if (screen.frequency === "Daily") {
     const start = splitDateTime(screen.start_datetime, true).time;
     const end = splitDateTime(screen.end_datetime, true).time;
-    
+
     if (!start && !end) return "Null";
-    
+
     return `${start || "?"} – ${end || "?"}`;
   }
   // LTO (Limited Time Offer)
   if (!screen.start_datetime && !screen.end_datetime) return "Null";
-  
+
   return `${displayDate(screen.start_datetime)} – ${displayDate(screen.end_datetime)}`;
 }
 
@@ -146,6 +155,45 @@ const EMPTY_FORM: ScreenFormState = {
   end_time: "",
 };
 
+export function validateScheduleFields(
+  form: Pick<
+    ScreenFormState,
+    | "frequency"
+    | "start_date"
+    | "start_time"
+    | "end_date"
+    | "end_time"
+  >,
+): string | null {
+  if (form.frequency !== "LTO") return null;
+
+  if (
+    !form.start_date ||
+    !form.start_time ||
+    !form.end_date ||
+    !form.end_time
+  ) {
+    return "LTO requires a start date, start time, end date, and end time";
+  }
+
+  const start = new Date(
+    `${form.start_date}T${form.start_time}:00${OUTLET_TIMEZONE_OFFSET}`,
+  );
+  const end = new Date(
+    `${form.end_date}T${form.end_time}:00${OUTLET_TIMEZONE_OFFSET}`,
+  );
+
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return "LTO start and end must be valid dates and times";
+  }
+
+  if (end.getTime() <= start.getTime()) {
+    return "LTO end must be after start";
+  }
+
+  return null;
+}
+
 export default function OutletScreenConfiguration() {
   const [screens, setScreens] = useState<OutletScreen[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
@@ -153,14 +201,24 @@ export default function OutletScreenConfiguration() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [outletSearch, setOutletSearch] = useState("");
+
   const [showForm, setShowForm] = useState(false);
   const [editingScreenId, setEditingScreenId] = useState<string | null>(null);
   const [form, setForm] = useState<ScreenFormState>(EMPTY_FORM);
+  const [outletFilter, setOutletFilter] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const [now, setNow] = useState(() => Date.now());
+
   useEffect(() => {
     loadData();
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(timer);
   }, []);
 
   async function loadData() {
@@ -185,10 +243,42 @@ export default function OutletScreenConfiguration() {
     }
   }
 
+  const filteredScreens = useMemo(() => {
+    const query = outletSearch.trim().toLowerCase();
+    if (!query) return screens;
+    return screens.filter(
+      (screen) =>
+        (screen.outlet_name ?? "").toLowerCase().includes(query) ||
+        String(screen.outlet_uid ?? "").toLowerCase().includes(query),
+    );
+  }, [screens, outletSearch]);
+
+  const filteredOutlets = useMemo(() => {
+    const query = outletFilter.trim().toLowerCase();
+    if (!query) return outlets;
+    return outlets.filter(
+      (outlet) =>
+        (outlet.outlet_name ?? "").toLowerCase().includes(query) ||
+        String(outlet.outlet_id ?? "").toLowerCase().includes(query),
+    );
+  }, [outlets, outletFilter]);
+
+  const outletOptions = useMemo(() => {
+    if (
+      !form.outlet_uid ||
+      filteredOutlets.some((outlet) => outlet.uuid === form.outlet_uid)
+    ) {
+      return filteredOutlets;
+    }
+    const selected = outlets.find((outlet) => outlet.uuid === form.outlet_uid);
+    return selected ? [selected, ...filteredOutlets] : filteredOutlets;
+  }, [filteredOutlets, outlets, form.outlet_uid]);
+
   // Opens the form to add a new outlet screen
   function openAddForm() {
     setEditingScreenId(null);
     setForm(EMPTY_FORM);
+    setOutletFilter("");
     setFormError(null);
     setShowForm(true);
   }
@@ -219,6 +309,7 @@ export default function OutletScreenConfiguration() {
       end_time: end.time,
     });
 
+    setOutletFilter("");
     setFormError(null);
     setShowForm(true);
   }
@@ -228,6 +319,7 @@ export default function OutletScreenConfiguration() {
     setShowForm(false);
     setEditingScreenId(null);
     setForm(EMPTY_FORM);
+    setOutletFilter("");
     setFormError(null);
   }
 
@@ -322,6 +414,12 @@ export default function OutletScreenConfiguration() {
       return;
     }
 
+    const scheduleError = validateScheduleFields(form);
+    if (scheduleError) {
+      setFormError(scheduleError);
+      return;
+    }
+
     const { start_datetime, end_datetime } = buildScheduleFields();
 
     const payload = {
@@ -404,14 +502,41 @@ export default function OutletScreenConfiguration() {
       <div className="outlet-screen-dashboard-header">
         <h2>Outlet Screens</h2>
         <div>
+          <input
+            type="text"
+            className="outlet-screen-search"
+            placeholder="Search outlet..."
+            aria-label="Search by outlet name"
+            value={outletSearch}
+            onChange={(e) => setOutletSearch(e.target.value)}
+          />
+          {outletSearch && (
+            <button
+              type="button"
+              onClick={() => setOutletSearch("")}
+              aria-label="Clear outlet search"
+            >
+              Clear
+            </button>
+          )}
           <button onClick={loadData}>Refresh</button>
           <button onClick={openAddForm}>Add Screen</button>
         </div>
       </div>
 
+      {outletSearch && screens.length > 0 && (
+        <p className="outlet-screen-filter-info">
+          Showing {filteredScreens.length} of {screens.length} screens
+        </p>
+      )}
+
       {screens.length === 0 ? (
         <div className="empty-state">
           <p>No outlet screens configured.</p>
+        </div>
+      ) : filteredScreens.length === 0 ? (
+        <div className="empty-state">
+          <p>No outlet screens match "{outletSearch}".</p>
         </div>
       ) : (
         <div className="outlet-screen-table-container">
@@ -432,8 +557,15 @@ export default function OutletScreenConfiguration() {
               </tr>
             </thead>
             <tbody>
-              {screens.map((screen) => (
-                <tr key={screen.screen_id}>
+              {filteredScreens.map((screen) => (
+                <tr
+                  key={screen.screen_id}
+                  className={
+                    isLtoExpired(screen, now)
+                      ? "outlet-screen-row-expired"
+                      : undefined
+                  }
+                >
                   <td className="outlet-screen-actions">
                     <button
                       className="outlet-screen-edit-btn"
@@ -473,6 +605,14 @@ export default function OutletScreenConfiguration() {
             <form onSubmit={handleSubmit}>
               <label>
                 Outlet
+                <input
+                  type="text"
+                  className="outlet-screen-outlet-filter"
+                  placeholder="Filter outlets by name or ID..."
+                  aria-label="Filter outlets"
+                  value={outletFilter}
+                  onChange={(e) => setOutletFilter(e.target.value)}
+                />
                 <select
                   value={form.outlet_uid}
                   onChange={(e) =>
@@ -481,12 +621,17 @@ export default function OutletScreenConfiguration() {
                   required
                 >
                   <option value="">Select an outlet</option>
-                  {outlets.map((outlet) => (
+                  {outletOptions.map((outlet) => (
                     <option key={outlet.uuid} value={outlet.uuid ?? ""}>
                       {outlet.outlet_name ?? outlet.outlet_id}
                     </option>
                   ))}
                 </select>
+                {outletFilter && outletOptions.length === 0 && (
+                  <span className="outlet-screen-outlet-empty">
+                    No outlets match "{outletFilter}".
+                  </span>
+                )}
               </label>
 
               {form.outlet_uid && (

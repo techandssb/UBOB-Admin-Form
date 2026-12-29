@@ -47,6 +47,45 @@ _SELECT_JOIN = """
         ON os.video_uuid = ml.media_id
 """
 
+def _as_utc(value) -> datetime | None:
+    """Return an aware UTC datetime, assuming naive DB values are UTC."""
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        value = _normalize_outlet_datetime(value)
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
+
+
+def _to_utc_iso(value) -> str | None:
+    """Serialize a DB timestamp as an explicit UTC ISO string."""
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        return value
+
+    return _as_utc(value).isoformat()
+
+
+def _validate_lto_schedule(frequency, start_datetime, end_datetime) -> str | None:
+    """LTO rows must carry both boundaries, with the end after the start."""
+    if frequency != "LTO":
+        return None
+
+    if not start_datetime or not end_datetime:
+        return "LTO requires start_datetime and end_datetime"
+
+    if end_datetime <= start_datetime:
+        return "end_datetime must be after start_datetime"
+
+    return None
+
+
 def _row_to_dict(row) -> dict:
     return {
         "screen_id": str(row[0]),
@@ -59,10 +98,10 @@ def _row_to_dict(row) -> dict:
         "video_uuid": str(row[7]) if row[7] else None,
         "video_name": row[8],
         "object_key": row[9],
-        "created_at": row[10].isoformat() if row[10] else None,
-        "updated_at": row[11].isoformat() if row[11] else None,
-        "start_datetime": row[12].isoformat() if row[12] else None,
-        "end_datetime": row[13].isoformat() if row[13] else None,
+        "created_at": _to_utc_iso(row[10]),
+        "updated_at": _to_utc_iso(row[11]),
+        "start_datetime": _to_utc_iso(row[12]),
+        "end_datetime": _to_utc_iso(row[13]),
         "frequency": row[14],
     }
 
@@ -164,6 +203,13 @@ def create_outlet_screen(
         batch_num = None
 
     try:
+        start_datetime = _normalize_outlet_datetime(start_datetime)
+        end_datetime = _normalize_outlet_datetime(end_datetime)
+
+        schedule_error = _validate_lto_schedule(frequency, start_datetime, end_datetime)
+        if schedule_error:
+            return {"success": False, "error": schedule_error}
+
         with get_db_connection() as (conn, cur):
             query = """
                 INSERT INTO outlet_screens
@@ -172,9 +218,6 @@ def create_outlet_screen(
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING screen_id;
             """
-            start_datetime = _normalize_outlet_datetime(start_datetime)
-            end_datetime = _normalize_outlet_datetime(end_datetime)
-            
             cur.execute(query, (outlet_uid, screen_type, batch_num, tier, orientation,
                                  video_uuid, start_datetime, end_datetime, frequency))
             screen_id = cur.fetchone()[0]
@@ -208,32 +251,59 @@ def update_outlet_screen(screen_id: str, fields: dict) -> dict:
     if "frequency" in fields and fields["frequency"] not in VALID_FREQUENCIES:
         return {"success": False, "error": f"frequency must be one of {VALID_FREQUENCIES}"}
     
-    if "start_datetime" in fields:
-        fields["start_datetime"] = _normalize_outlet_datetime(fields["start_datetime"])
-
-    if "end_datetime" in fields:
-        fields["end_datetime"] = _normalize_outlet_datetime(fields["end_datetime"])
-
-    set_clauses = [f"{col} = %s" for col in fields.keys()]
-    set_clauses.append("updated_at = %s")
-    
-    values = list(fields.values()) + [datetime.now(timezone.utc), screen_id]
-
     try:
+        if "start_datetime" in fields:
+            fields["start_datetime"] = _normalize_outlet_datetime(fields["start_datetime"])
+
+        if "end_datetime" in fields:
+            fields["end_datetime"] = _normalize_outlet_datetime(fields["end_datetime"])
+
+        set_clauses = [f"{col} = %s" for col in fields.keys()]
+        set_clauses.append("updated_at = %s")
+
+        values = list(fields.values()) + [datetime.now(timezone.utc), screen_id]
+
         with get_db_connection() as (conn, cur):
+            cur.execute(
+                "SELECT frequency, start_datetime, end_datetime FROM outlet_screens WHERE screen_id = %s;",
+                [screen_id],
+            )
+            existing = cur.fetchone()
+
+            if not existing:
+                return {"success": False, "error": "Screen not found"}
+
+            effective_frequency = fields.get("frequency", existing[0])
+            effective_start = (
+                fields["start_datetime"]
+                if "start_datetime" in fields
+                else _as_utc(existing[1])
+            )
+            effective_end = (
+                fields["end_datetime"]
+                if "end_datetime" in fields
+                else _as_utc(existing[2])
+            )
+
+            schedule_error = _validate_lto_schedule(
+                effective_frequency, effective_start, effective_end
+            )
+            if schedule_error:
+                return {"success": False, "error": schedule_error}
+
             query = f"""
                 UPDATE outlet_screens
                 SET {', '.join(set_clauses)}
                 WHERE screen_id = %s
                 RETURNING screen_id;
             """
-            
+
             cur.execute(query, values)
             result = cur.fetchone()
 
             if not result:
                 return {"success": False, "error": "Screen not found"}
-            
+
             conn.commit()
 
         return {"success": True, **get_outlet_screen(screen_id)}
@@ -337,9 +407,9 @@ def _player_row_to_dict(row) -> dict:
         "video_name": row[10],
         "object_key": object_key,
         "url": url,
-        "created_at": row[12].isoformat() if row[12] else None,
-        "start_datetime": row[13].isoformat() if row[13] else None,
-        "end_datetime": row[14].isoformat() if row[14] else None,
+        "created_at": _to_utc_iso(row[12]),
+        "start_datetime": _to_utc_iso(row[13]),
+        "end_datetime": _to_utc_iso(row[14]),
         "frequency": row[15],
         "type": _media_type_from_key(object_key),
     }
@@ -439,8 +509,8 @@ def compute_media_player_etag(rows: list) -> str:
                     str(row[8]),  # orientation
                     str(row[9]),  # video_uuid
                     str(row[11]), # object_key
-                    row[13].isoformat() if row[13] else "",
-                    row[14].isoformat() if row[14] else "",
+                    _to_utc_iso(row[13]) or "",
+                    _to_utc_iso(row[14]) or "",
                     str(row[15] or ""),
                 ]
             )
